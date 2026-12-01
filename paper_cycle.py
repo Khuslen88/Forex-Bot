@@ -1,6 +1,6 @@
 """BTC/USD paper execution and monitoring; no live broker or order path."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import html
@@ -32,13 +32,22 @@ def digest(x):
     return sha256(canonical(x).encode()).hexdigest()
 
 
-def connect(path):
+def connect(path, *, symbol=SYMBOL, one_way_bps=None):
+    if symbol not in (SYMBOL, "EUR/USD", "XAU/USD"):
+        raise ValueError("Unsupported paper instrument")
+    if symbol == SYMBOL and one_way_bps is None:
+        policy = CONFIG
+    else:
+        if one_way_bps is None or not math.isfinite(one_way_bps) or not 0 <= one_way_bps < 10000:
+            raise ValueError("Supply finite one-way simulated costs below 10,000 bps")
+        policy = dict(CONFIG, symbol=symbol, one_way_bps=one_way_bps)
+
     db = sqlite3.connect(path, timeout=15, isolation_level=None)
     try:
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(SCHEMA)
-        db.execute("INSERT OR IGNORE INTO settings(id,policy) VALUES(1,?)", (canonical(CONFIG),))
-        if db.execute("SELECT policy FROM settings WHERE id=1").fetchone()[0] != canonical(CONFIG):
+        db.execute("INSERT OR IGNORE INTO settings(id,policy) VALUES(1,?)", (canonical(policy),))
+        if db.execute("SELECT policy FROM settings WHERE id=1").fetchone()[0] != canonical(policy):
             raise ValueError("Risk or strategy parameters changed; use a new ledger")
     except BaseException:
         db.close()
@@ -62,14 +71,19 @@ def event(db, kind, detail):
     db.execute("INSERT INTO events(at,kind,detail) VALUES(?,?,?)", (utc().isoformat(), kind, canonical(detail)))
 
 
-def initial():
-    c = CONFIG["capital"]
+def get_policy(db):
+    return json.loads(db.execute("SELECT policy FROM settings WHERE id=1").fetchone()[0])
+
+
+def initial(policy):
+    c = policy["capital"]
     return dict(cash=c, qty=0., equity=c, peak=c, desired=None, halted=False, reason="not started",
                 daily_loss=0., drawdown=0., attempt=None, fill=None)
 
 
 def reconciled(db):
-    state, records = initial(), {}
+    policy = get_policy(db)
+    state, records = initial(policy), {}
     fills = {day: (oid, json.loads(payload)) for oid, day, payload in db.execute(
         "SELECT order_id,day,payload FROM fills")}
     for day, payload, result in db.execute("SELECT day,candle,result FROM cycles ORDER BY day"):
@@ -82,7 +96,7 @@ def reconciled(db):
             q, price, fee = (fill[k] for k in ("qty", "price", "fee"))
             if fill["side"] not in ("buy", "sell") or q <= 0 or price != candle["open"]:
                 raise ValueError("Invalid committed fill")
-            if not math.isclose(fee, q * price * CONFIG["one_way_bps"]/10000, abs_tol=1e-8):
+            if not math.isclose(fee, q * price * policy["one_way_bps"]/10000, abs_tol=1e-8):
                 raise ValueError("Fee mismatch")
             signed = q if fill["side"] == "buy" else -q
             cash, qty = cash - signed * price - fee, qty + signed
@@ -102,7 +116,9 @@ def step(db, candles, *, fresh=False, simulate="normal", failure=None):
     """Atomically process a single closed candle. No external calls in this transaction."""
     if simulate not in ("normal", "partial", "rejected"):
         raise ValueError("Unknown simulation mode")
-    with transaction(db, write=True):
+    with (nullcontext() if db.in_transaction else transaction(db, write=True)):
+        policy = get_policy(db)
+        symbol = policy.get("symbol", SYMBOL)
         seen, prev = reconciled(db)
         n = len(seen)
         if list(seen.values()) != candles[:n]:
@@ -115,18 +131,18 @@ def step(db, candles, *, fresh=False, simulate="normal", failure=None):
         day, o, close = (candle[k] for k in ("date", "open", "close"))
         cash, qty = prev["cash"], prev["qty"]
         eq_open = cash + qty*o
-        at_open = (1-eq_open/prev["equity"] >= CONFIG["daily_loss"] or
-                   1-eq_open/prev["peak"] >= CONFIG["max_drawdown"])
+        at_open = (1-eq_open/prev["equity"] >= policy["daily_loss"] or
+                   1-eq_open/prev["peak"] >= policy["max_drawdown"])
         halted = prev["halted"] or at_open
         paused = bool(db.execute("SELECT paused FROM settings WHERE id=1").fetchone()[0])
         side = ("sell" if qty and (prev["desired"] == 0 or halted) else
                 "buy" if not qty and prev["desired"] == 1 and not (paused or halted) else None)
         fill, attempt = None, None
         if side:
-            rate = CONFIG["one_way_bps"]/10000
-            size = qty if side == "sell" else min(eq_open*CONFIG["max_exposure"], cash/(1+rate))/o
+            rate = policy["one_way_bps"]/10000
+            size = qty if side == "sell" else min(eq_open*policy["max_exposure"], cash/(1+rate))/o
             done = size * {"normal":1, "partial":.5, "rejected":0}[simulate]
-            oid = digest([SYMBOL, day, side, "paper-v1"])[:32]
+            oid = digest([symbol, day, side, "paper-v1"])[:32]
             label = "filled" if done == size else "partial_remainder_canceled" if done else "rejected"
             attempt = dict(order_id=oid, side=side, status=label, requested_qty=size)
             if done:
@@ -142,10 +158,10 @@ def step(db, candles, *, fresh=False, simulate="normal", failure=None):
         equity = cash + qty*close
         peak = max(prev["peak"], eq_open, equity)
         dd, loss = 1-equity/peak, 1-equity/prev["equity"]
-        halted = halted or dd >= CONFIG["max_drawdown"] or loss >= CONFIG["daily_loss"]
+        halted = halted or dd >= policy["max_drawdown"] or loss >= policy["daily_loss"]
         if halted and not prev["halted"]:
             event(db, "risk_halt", dict(date=day, drawdown=dd, daily_loss=loss, at_open=at_open))
-        slow, fast = CONFIG["slow"], CONFIG["fast"]
+        slow, fast = policy["slow"], policy["fast"]
         values = [b["close"] for b in candles[max(0,n+1-slow):n+1]]
         if halted:
             desired, reason = 0, "Risk halt: block entries and reduce exposure"
@@ -177,6 +193,8 @@ def set_pause(db, paused):
 
 def status(db, expected=None):
     with transaction(db):
+        policy = get_policy(db)
+        symbol = policy.get("symbol", SYMBOL)
         records, s = reconciled(db)
         paused = bool(db.execute("SELECT paused FROM settings WHERE id=1").fetchone()[0])
         last = next(reversed(records), None)
@@ -190,10 +208,10 @@ def status(db, expected=None):
         feed_events = [e for e in events if e["kind"] in ("input_or_state_block", "snapshot_checked")]
         if feed_events and feed_events[0]["kind"] == "input_or_state_block":
             alerts.append("INPUT_OR_STATE_BLOCK")
-        return dict(mode="paper-only", symbol=SYMBOL, last_valid_candle=last, cycles=len(records),
-                    cash=s["cash"], equity=s["equity"], position_btc=s["qty"],
+        return dict(mode="paper-only", symbol=symbol, last_valid_candle=last, cycles=len(records),
+                    cash=s["cash"], equity=s["equity"], **({"position_btc": s["qty"]} if symbol == SYMBOL else {"position_units": s["qty"]}),
                     drawdown_pct=100*s["drawdown"], costs=sum(json.loads(x[0])["fee"] for x in db.execute(
-                    "SELECT payload FROM fills")), reason=s["reason"], alerts=alerts, config=CONFIG,
+                    "SELECT payload FROM fills")), reason=s["reason"], alerts=alerts, config=policy,
                     last_decision=s, events=events)
 
 
@@ -206,7 +224,7 @@ def dashboard(s):
     return ("<!doctype html><html lang='en'><meta charset='utf-8'><title>BTC Paper Bot</title>"
             "<style>body{font:16px system-ui;max-width:850px;margin:2em auto;padding:0 1em}"
             "td,th{text-align:left;padding:.4em;border-bottom:1px solid #ccc}pre{white-space:pre-wrap}</style>"
-            "<h1>BTC/USD Paper Bot</h1><p>Offline simulation. No broker connection.</p><table>"
+            f"<h1>{escape(s['symbol'])} Paper Bot</h1><p>Offline simulation. No broker connection.</p><table>"
             + table + "</table><h2>Audit log</h2><pre>" + details + "</pre></html>")
 
 
