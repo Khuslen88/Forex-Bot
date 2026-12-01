@@ -259,7 +259,7 @@ def fetch_and_prepare(client, symbol: str, denoise: str = "none") -> pd.DataFram
     return df
 
 
-def get_model_action(model, df: pd.DataFrame) -> int:
+def get_model_action(model, df: pd.DataFrame, position: int = 0) -> int:
     """
     Build the observation from the latest data and get the model's action.
     Uses the same logic as ForexFeatureEnv._get_obs().
@@ -271,11 +271,12 @@ def get_model_action(model, df: pd.DataFrame) -> int:
     prices = df["Close"].values.astype(np.float64)
     idx = len(prices) - 1  # latest bar
 
-    # Base observation: 20 returns + vol + position (assume flat for signal)
+    # Base observation: 20 returns + vol + current account position
     window_prices = prices[idx - window: idx + 1]
     returns = np.diff(window_prices) / window_prices[:-1]
     rolling_vol = float(np.std(returns) * np.sqrt(252))
-    position = 0.0  # assume flat for signal generation
+    if position not in (-1, 0, 1):
+        raise ValueError("Position must be -1 (short), 0 (flat), or 1 (long)")
 
     base_obs = np.append(returns, [rolling_vol, position]).astype(np.float32)
 
@@ -387,7 +388,8 @@ def run_pair(pair: str, client, args):
     df = fetch_and_prepare(client, symbol, denoise=model_denoise)
 
     # Get model decision
-    action = get_model_action(model, df)
+    position = client.get_net_position(symbol) if args.broker == "paper" else 0
+    action = get_model_action(model, df, position=position)
     print(f"\n  Model signal: {ACTION_NAMES[action]}")
 
     # Execute
